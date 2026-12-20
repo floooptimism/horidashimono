@@ -84,3 +84,39 @@ def test_resolve_single_pass_no_double_substitution():
     res_vita = resolve_query("playstation vita")
     assert res_vita.jp_query == "PS Vita"
     assert res_vita.matched_aliases == (("playstation vita", "PS Vita"),)
+
+
+def test_default_translators_handle_none_and_empty_without_stringifying_none(monkeypatch):
+    import deep_translator
+
+    class FakeGoogleTranslator:
+        def __init__(self, source: str, target: str) -> None:
+            self.source = source
+            self.target = target
+
+        def translate(self, _text: str):
+            return None
+
+    monkeypatch.setattr(deep_translator, "GoogleTranslator", FakeGoogleTranslator)
+
+    res = resolve_query("rare synth", translate=True)
+    assert res.jp_query == "rare synth"
+    assert res.used_translator is False
+    assert res.warning is None
+
+    translated, warning = translate_text("動作未確認です")
+    assert translated == "動作未確認です"
+    assert warning is None
+
+    class EmptyGoogleTranslator(FakeGoogleTranslator):
+        def translate(self, _text: str):
+            return ""
+
+    monkeypatch.setattr(deep_translator, "GoogleTranslator", EmptyGoogleTranslator)
+    res_empty = resolve_query("rare synth", translate=True)
+    assert res_empty.jp_query == "rare synth"
+    assert res_empty.used_translator is False
+
+    translated_empty, warning_empty = translate_text("動作未確認です")
+    assert translated_empty == "動作未確認です"
+    assert warning_empty is None

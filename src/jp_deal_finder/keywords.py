@@ -155,13 +155,15 @@ class ResolvedQuery:
 def _default_en_to_jp_translator(text: str) -> str:
     from deep_translator import GoogleTranslator
 
-    return str(GoogleTranslator(source="auto", target="ja").translate(text))
+    result = GoogleTranslator(source="auto", target="ja").translate(text)
+    return result if isinstance(result, str) else ""
 
 
 def _default_jp_to_en_translator(text: str) -> str:
     from deep_translator import GoogleTranslator
 
-    return str(GoogleTranslator(source="ja", target="en").translate(text))
+    result = GoogleTranslator(source="ja", target="en").translate(text)
+    return result if isinstance(result, str) else ""
 
 
 def _normalize_spaces(text: str) -> str:

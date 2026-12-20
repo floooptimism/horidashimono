@@ -188,3 +188,30 @@ def test_score_listings_non_junk_mode_low_confidence_and_decoy_penalty():
     )
     assert scored_low[0].discount_pct == 50.0
     assert scored_low[0].deal_score == 0.0
+
+
+def test_score_listings_guards_zero_price_under_confident_and_low_confidence_stats():
+    naive_now = datetime(2026, 12, 20, 8, 0)  # Also exercises naive `now` normalization
+    sold_confident = [
+        _listing(f"s{i}", "オリンパス XA", 10000, status="ITEM_STATUS_SOLD_OUT")
+        for i in range(6)
+    ]
+    stats_confident = compute_comp_stats("オリンパス XA", sold_confident)
+
+    active = [
+        _listing("a_no_price", "オリンパス XA 動作未確認", 0, created=datetime(2026, 12, 20, 7, 0, tzinfo=timezone.utc)),
+        _listing("a_normal", "オリンパス XA 本体", 9000, created=datetime(2026, 12, 10, 7, 0, tzinfo=timezone.utc)),
+        _listing("a_overpriced_hard", "オリンパス XA 液晶割れ", 25000, created=datetime(2026, 12, 10, 7, 0, tzinfo=timezone.utc)),
+    ]
+    scored_conf = score_listings(active, stats_confident, junk_mode=True, now=naive_now)
+    by_id_conf = {s.listing.id: s for s in scored_conf}
+    assert by_id_conf["a_no_price"].discount_pct is None
+    assert scored_conf[-1].listing.id == "a_no_price"
+    assert [s.listing.id for s in scored_conf].index("a_normal") < [s.listing.id for s in scored_conf].index("a_no_price")
+
+    low_conf_stats = compute_comp_stats("オリンパス XA", sold_confident[:2])
+    scored_low = score_listings(active, low_conf_stats, junk_mode=True, now=naive_now)
+    by_id_low = {s.listing.id: s for s in scored_low}
+    assert by_id_low["a_no_price"].discount_pct is None
+    assert scored_low[-1].listing.id == "a_no_price"
+    assert [s.listing.id for s in scored_low].index("a_normal") < [s.listing.id for s in scored_low].index("a_no_price")

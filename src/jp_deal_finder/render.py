@@ -27,7 +27,7 @@ def default_report_path(
 ) -> Path:
     ts = (now or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
     slug = re.sub(r"[^a-zA-Z0-9\u3040-\u30ff\u4e00-\u9fff]+", "-", slug_source.strip()).strip("-").lower()
-    slug = slug[:48] or "search"
+    slug = slug[:48].rstrip("-") or "search"
     target_dir = reports_dir if reports_dir is not None else Path("reports")
     return target_dir / f"{ts}-{slug}.html"
 
@@ -372,14 +372,51 @@ def render_html_report(
   [hideHardEl, showDecoysEl, sortEl].forEach(el => el.addEventListener('change', apply));
 
   const toast = document.getElementById('toast');
-  grid.addEventListener('click', async (ev) => {{
+  let toastTimer = null;
+  function showToast(message, ok) {{
+    toast.textContent = message;
+    toast.style.background = ok ? '#22c55e' : '#f59e0b';
+    toast.style.color = ok ? '#052e16' : '#1e293b';
+    toast.style.display = 'block';
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {{ toast.style.display = 'none'; }}, 2400);
+  }}
+
+  function copyTextSync(text) {{
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {{
+      ok = document.execCommand('copy');
+    }} catch (_) {{
+      ok = false;
+    }}
+    document.body.removeChild(ta);
+    return ok;
+  }}
+
+  grid.addEventListener('click', (ev) => {{
     const btn = ev.target.closest('.btn-onemall');
     if (!btn) return;
-    const mercariUrl = btn.dataset.url;
-    const onemallUrl = btn.dataset.onemall;
-    try {{ await navigator.clipboard.writeText(mercariUrl); }} catch (_) {{}}
-    toast.style.display = 'block';
-    setTimeout(() => {{ toast.style.display = 'none'; }}, 2400);
+    const mercariUrl = btn.dataset.url || '';
+    const onemallUrl = btn.dataset.onemall || '';
+    const copied = copyTextSync(mercariUrl);
+    if (copied) {{
+      showToast('Copied Mercari URL — paste into OneMall', true);
+    }} else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {{
+      navigator.clipboard.writeText(mercariUrl).then(
+        () => showToast('Copied Mercari URL — paste into OneMall', true),
+        () => showToast('Could not auto-copy — copy Mercari link manually', false)
+      );
+    }} else {{
+      showToast('Could not auto-copy — copy Mercari link manually', false);
+    }}
     window.open(onemallUrl, '_blank', 'noopener');
   }});
   apply();

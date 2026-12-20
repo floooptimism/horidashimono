@@ -230,7 +230,7 @@ async def _handle_hunt(args: argparse.Namespace, client: MercariClient, console:
                 seen_ids.add(s.listing.id)
                 all_scored.append(s)
 
-    all_scored.sort(key=lambda s: (-s.deal_score, s.listing.price))
+    all_scored.sort(key=lambda s: (s.listing.price <= 0, -s.deal_score, s.listing.price))
 
     if args.deep > 0:
         candidates = [s.listing for s in all_scored if not s.is_decoy]
@@ -242,7 +242,7 @@ async def _handle_hunt(args: argparse.Namespace, client: MercariClient, console:
             updated_listing = enriched_by_id.get(s.listing.id, s.listing)
             st = stats_by_q[s.source_query]
             rescored.extend(score_listings([updated_listing], st, junk_mode=junk_mode, source_query=s.source_query))
-        all_scored = sorted(rescored, key=lambda s: (-s.deal_score, s.listing.price))
+        all_scored = sorted(rescored, key=lambda s: (s.listing.price <= 0, -s.deal_score, s.listing.price))
 
     filtered_terminal = _filter_scored(
         all_scored,

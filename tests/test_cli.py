@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
@@ -6,7 +7,7 @@ from rich.console import Console
 
 from jp_deal_finder.cache import SearchCache
 from jp_deal_finder.cli import run_cli
-from jp_deal_finder.client import SearchPairResult
+from jp_deal_finder.client import MercariClientError, SearchPairResult
 from jp_deal_finder.models import Listing
 
 
@@ -181,3 +182,166 @@ def test_cli_cache_clear(tmp_path):
     code = run_cli(["cache-clear", "--cache-path", str(db_path)], console=console)
     assert code == 0
     assert "1" in buf.getvalue()
+
+
+def test_cli_search_deep_enriches_and_rescores(tmp_path):
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=140)
+    json_out = tmp_path / "deep_search.json"
+
+    class DeepSearchClient:
+        def __init__(self, cache: SearchCache) -> None:
+            self.cache = cache
+            self.enriched_calls: list[tuple[list[str], int]] = []
+
+        async def fetch_search_pair(self, active_keyword, sold_keyword, **kwargs):
+            active = [
+                _item("m_hidden_hard", f"{sold_keyword} 本体", 4000),
+                _item("m_hidden_promising", f"{sold_keyword} 本体B", 4000),
+                _item("m_normal", f"{sold_keyword} 本体C", 4000),
+                _item("m_decoy", f"{sold_keyword} 空箱", 1000),
+            ]
+            sold = [_item(f"s{i}", sold_keyword, 10000, status="ITEM_STATUS_SOLD_OUT") for i in range(6)]
+            return SearchPairResult(active=active, sold=sold, active_from_cache=False, sold_from_cache=False)
+
+        async def enrich_items(self, listings, count):
+            self.enriched_calls.append(([item.id for item in listings], count))
+            updated = []
+            for item in listings[:count]:
+                if item.id == "m_hidden_hard":
+                    updated.append(_item(item.id, item.name, item.price, description="液晶割れ 部品取り"))
+                elif item.id == "m_hidden_promising":
+                    updated.append(_item(item.id, item.name, item.price, description="動作未確認 充電器なし"))
+                else:
+                    updated.append(item)
+            return updated
+
+    clients: list[DeepSearchClient] = []
+
+    def factory(cache: SearchCache):
+        c = DeepSearchClient(cache)
+        clients.append(c)
+        return c
+
+    code = run_cli(
+        [
+            "search",
+            "olympus xa",
+            "--junk",
+            "--deep",
+            "2",
+            "--hide-hard-junk",
+            "--no-html",
+            "--json",
+            str(json_out),
+            "--cache-path",
+            str(tmp_path / "cache.db"),
+        ],
+        client_factory=factory,
+        console=console,
+    )
+    assert code == 0
+    assert clients[0].enriched_calls == [(["m_hidden_hard", "m_hidden_promising", "m_normal"], 2)]
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    ids = [item["id"] for item in payload["items"]]
+    assert ids == ["m_hidden_promising", "m_normal"]
+    assert payload["items"][0]["junk_tier"] == "promising_junk"
+    assert payload["items"][1]["junk_tier"] == "normal"
+    assert payload["items"][0]["deal_score"] == payload["items"][1]["deal_score"] + 12.0
+
+
+def test_cli_hunt_deep_enriches_and_rescores(tmp_path):
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=140)
+    json_out = tmp_path / "deep_hunt.json"
+
+    class DeepHuntClient:
+        def __init__(self, cache: SearchCache) -> None:
+            self.cache = cache
+            self.enriched_calls: list[tuple[list[str], int]] = []
+
+        async def fetch_search_pair(self, active_keyword, sold_keyword, **kwargs):
+            slug = sold_keyword.replace(" ", "_")
+            active = [
+                _item(f"h_hard_{slug}", f"{active_keyword} 本体", 4000),
+                _item(f"h_prom_{slug}", f"{active_keyword} 本体2", 4000),
+            ]
+            sold = [_item(f"s_{slug}_{i}", sold_keyword, 10000, status="ITEM_STATUS_SOLD_OUT") for i in range(6)]
+            return SearchPairResult(active=active, sold=sold, active_from_cache=False, sold_from_cache=False)
+
+        async def enrich_items(self, listings, count):
+            self.enriched_calls.append(([item.id for item in listings], count))
+            out = []
+            for idx, item in enumerate(listings[:count]):
+                desc = "液晶割れ" if idx == 0 else "動作未確認"
+                out.append(_item(item.id, item.name, item.price, description=desc))
+            return out
+
+    clients: list[DeepHuntClient] = []
+
+    def factory(cache: SearchCache):
+        c = DeepHuntClient(cache)
+        clients.append(c)
+        return c
+
+    code = run_cli(
+        [
+            "hunt",
+            "--preset",
+            "walkman-audio",
+            "--deep",
+            "2",
+            "--no-html",
+            "--json",
+            str(json_out),
+            "--cache-path",
+            str(tmp_path / "cache.db"),
+        ],
+        client_factory=factory,
+        console=console,
+    )
+    assert code == 0
+    assert len(clients[0].enriched_calls) == 1
+    assert clients[0].enriched_calls[0][1] == 2
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    by_id = {item["id"]: item for item in payload["items"]}
+    enriched_first_id, enriched_second_id = clients[0].enriched_calls[0][0][:2]
+    assert by_id[enriched_first_id]["junk_tier"] == "hard_junk"
+    assert by_id[enriched_second_id]["junk_tier"] == "promising_junk"
+    assert payload["items"][0]["id"] == enriched_second_id
+    assert payload["items"][-1]["id"] == enriched_first_id
+
+
+def test_cli_mercari_client_error_prints_error_and_exits_1(tmp_path):
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=140)
+
+    class FailingClient:
+        def __init__(self, cache: SearchCache) -> None:
+            self.cache = cache
+
+        async def fetch_search_pair(self, active_keyword, sold_keyword, **kwargs):
+            raise MercariClientError("Mercari API error [503]")
+
+        async def get_item(self, item_id):
+            raise MercariClientError("Inspect failed [500]")
+
+    code_search = run_cli(
+        ["search", "olympus xa", "--no-html", "--cache-path", str(tmp_path / "cache.db")],
+        client_factory=FailingClient,
+        console=console,
+    )
+    assert code_search == 1
+    assert "Error:" in buf.getvalue()
+    assert "Mercari API error [503]" in buf.getvalue()
+
+    buf_inspect = StringIO()
+    console_inspect = Console(file=buf_inspect, force_terminal=False, width=140)
+    code_inspect = run_cli(
+        ["inspect", "m12345", "--cache-path", str(tmp_path / "cache.db")],
+        client_factory=FailingClient,
+        console=console_inspect,
+    )
+    assert code_inspect == 1
+    assert "Error:" in buf_inspect.getvalue()
+    assert "Inspect failed [500]" in buf_inspect.getvalue()

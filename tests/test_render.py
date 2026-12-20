@@ -168,3 +168,31 @@ def test_default_report_path_sanitizes_slug(tmp_path):
     path = default_report_path("olympus xa / junk!", reports_dir=tmp_path, now=dt)
     assert path.parent == tmp_path
     assert path.name == "20261220-163000-olympus-xa-junk.html"
+
+    long_source = ("a" * 47) + " " + "extra"
+    truncated = default_report_path(long_source, reports_dir=tmp_path, now=dt)
+    assert truncated.name == f"20261220-163000-{'a' * 47}.html"
+
+
+def test_render_html_report_uses_sync_onemall_copy_fallback_and_handles_empty_stats_and_no_buyee():
+    shop_item = _sample_scored(
+        name="ソニー ウォークマン",
+        item_id="shop_999",
+        discount_pct=None,
+        links=build_links("shop_999", "ITEM_TYPE_BEYOND"),
+    )
+    assert shop_item.links.buyee is None
+
+    html_doc = render_html_report([shop_item], [], title="shop test", jp_query="ソニー ウォークマン")
+    assert '<a class="btn btn-buyee"' not in html_doc
+    assert "buyee.jp" not in html_doc
+    assert "document.execCommand('copy')" in html_doc
+    assert "document.createElement('textarea')" in html_doc
+    assert "await navigator.clipboard" not in html_doc
+    assert "Copied Mercari URL — paste into OneMall" in html_doc
+    assert "Could not auto-copy — copy Mercari link manually" in html_doc
+
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=140)
+    render_terminal_table([shop_item], [], title="shop test", jp_query="ソニー ウォークマン", console=console)
+    assert "shop_999" in buf.getvalue()

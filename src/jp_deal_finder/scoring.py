@@ -196,6 +196,8 @@ def score_listings(
 ) -> list[ScoredListing]:
     """Classify and rank active listings against sold-comp statistics."""
     ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
     fresh_cutoff = ref_now - timedelta(hours=24)
     scored: list[ScoredListing] = []
 
@@ -204,7 +206,7 @@ def score_listings(
         junk_tier, junk_signals = classify_junk(item.name, item.description)
 
         discount_pct: float | None = None
-        if comp_stats.median_price and comp_stats.median_price > 0:
+        if item.price > 0 and comp_stats.median_price and comp_stats.median_price > 0:
             discount_pct = round(((comp_stats.median_price - item.price) / comp_stats.median_price) * 100.0, 1)
 
         base_score = 0.0
@@ -230,6 +232,9 @@ def score_listings(
         if is_decoy:
             base_score -= 100.0
 
+        if item.price <= 0:
+            base_score -= 100.0
+
         scored.append(
             ScoredListing(
                 listing=item,
@@ -244,5 +249,5 @@ def score_listings(
             )
         )
 
-    scored.sort(key=lambda s: (-s.deal_score, s.listing.price))
+    scored.sort(key=lambda s: (s.listing.price <= 0, -s.deal_score, s.listing.price))
     return scored
