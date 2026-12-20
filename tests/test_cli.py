@@ -3,12 +3,20 @@ from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 
+import pytest
 from rich.console import Console
 
+import jp_deal_finder.fx as fx_mod
 from jp_deal_finder.cache import SearchCache
 from jp_deal_finder.cli import run_cli
 from jp_deal_finder.client import MercariClientError, SearchPairResult
 from jp_deal_finder.models import Listing
+
+
+@pytest.fixture(autouse=True)
+def _stub_fx_rates(monkeypatch):
+    monkeypatch.delenv("JP_DEAL_FINDER_CURRENCY", raising=False)
+    monkeypatch.setattr(fx_mod, "fetch_jpy_rates", lambda timeout=5.0: {"PHP": 0.38, "USD": 0.0067, "EUR": 0.0061})
 
 
 def _item(
@@ -345,3 +353,64 @@ def test_cli_mercari_client_error_prints_error_and_exits_1(tmp_path):
     assert code_inspect == 1
     assert "Error:" in buf_inspect.getvalue()
     assert "Inspect failed [500]" in buf_inspect.getvalue()
+
+
+def test_cli_default_php_currency_and_overrides(tmp_path):
+    buf_php = StringIO()
+    console_php = Console(file=buf_php, force_terminal=False, width=140)
+    html_out = tmp_path / "php.html"
+
+    code = run_cli(
+        [
+            "search",
+            "olympus xa",
+            "--html",
+            str(html_out),
+            "--cache-path",
+            str(tmp_path / "cache.db"),
+        ],
+        client_factory=FakeClient,
+        console=console_php,
+    )
+    assert code == 0
+    assert "₱1,520" in buf_php.getvalue()
+    assert "₱1,520" in html_out.read_text(encoding="utf-8")
+
+    # Override to USD with manual FX rate
+    buf_usd = StringIO()
+    console_usd = Console(file=buf_usd, force_terminal=False, width=140)
+    code_usd = run_cli(
+        [
+            "inspect",
+            "m12345",
+            "--currency",
+            "USD",
+            "--fx-rate",
+            "0.01",
+            "--cache-path",
+            str(tmp_path / "cache.db"),
+        ],
+        client_factory=FakeClient,
+        console=console_usd,
+    )
+    assert code_usd == 0
+    assert "$55.00" in buf_usd.getvalue()
+
+    # Override to JPY only
+    buf_jpy = StringIO()
+    console_jpy = Console(file=buf_jpy, force_terminal=False, width=140)
+    code_jpy = run_cli(
+        [
+            "inspect",
+            "m12345",
+            "--currency",
+            "JPY",
+            "--cache-path",
+            str(tmp_path / "cache.db"),
+        ],
+        client_factory=FakeClient,
+        console=console_jpy,
+    )
+    assert code_jpy == 0
+    assert "₱" not in buf_jpy.getvalue()
+    assert "¥5,500" in buf_jpy.getvalue()

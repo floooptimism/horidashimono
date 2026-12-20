@@ -14,6 +14,7 @@ from rich.table import Table
 
 from jp_deal_finder.cache import SearchCache
 from jp_deal_finder.client import MercariClient, MercariClientError
+from jp_deal_finder.fx import CurrencyDisplay, resolve_currency
 from jp_deal_finder.keywords import PRESETS, resolve_query, translate_text
 from jp_deal_finder.links import build_links
 from jp_deal_finder.models import CompStats, JunkTier, ScoredListing
@@ -31,6 +32,20 @@ from jp_deal_finder.scoring import classify_junk, compute_comp_stats, detect_dec
 def _add_common_cache_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cache-path", type=Path, default=None, help="Override SQLite cache database path")
     parser.add_argument("--no-cache", action="store_true", help="Bypass cached results and fetch fresh data")
+
+
+def _add_currency_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--currency",
+        default=None,
+        help="Display currency code (default: JP_DEAL_FINDER_CURRENCY or PHP; pass JPY for yen only)",
+    )
+    parser.add_argument(
+        "--fx-rate",
+        type=float,
+        default=None,
+        help="Manual JPY-to-currency rate override (e.g. 0.38 for JPY->PHP)",
+    )
 
 
 def _add_filter_and_output_args(parser: argparse.ArgumentParser) -> None:
@@ -58,16 +73,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("-j", "--junk", action="store_true", help="Hunt junk/untested units against normal sold comps")
     p_search.add_argument("--translate", action="store_true", help="Auto-translate unmapped English terms to Japanese")
     _add_filter_and_output_args(p_search)
+    _add_currency_args(p_search)
     _add_common_cache_args(p_search)
 
     p_hunt = sub.add_parser("hunt", help="Run a bundled multi-query preset sweep")
     p_hunt.add_argument("--preset", required=True, choices=sorted(PRESETS.keys()), help="Preset name")
     _add_filter_and_output_args(p_hunt)
+    _add_currency_args(p_hunt)
     _add_common_cache_args(p_hunt)
 
     p_inspect = sub.add_parser("inspect", help="Inspect full details for a Mercari item ID")
     p_inspect.add_argument("item_id", help="Mercari listing ID (e.g. m90925725213)")
     p_inspect.add_argument("--translate", action="store_true", help="Translate Japanese description to English")
+    _add_currency_args(p_inspect)
     _add_common_cache_args(p_inspect)
 
     sub.add_parser("presets", help="List available hunt presets")
@@ -112,6 +130,7 @@ def _emit_outputs(
     jp_query: str,
     args: argparse.Namespace,
     cache_note: str,
+    currency: CurrencyDisplay,
     console: Console,
 ) -> None:
     render_terminal_table(
@@ -121,27 +140,33 @@ def _emit_outputs(
         jp_query=jp_query,
         top=args.top,
         cache_note=cache_note,
+        currency=currency,
         console=console,
     )
 
     if not args.no_html:
         html_path = args.html or default_report_path(title)
-        html_doc = render_html_report(report_items, comp_stats, title=title, jp_query=jp_query)
+        html_doc = render_html_report(report_items, comp_stats, title=title, jp_query=jp_query, currency=currency)
         written = write_html_report(html_path, html_doc)
-        console.print(f"[green]HTML report saved:[/green] {written.resolve()}")
+        console.print(f"[green]HTML report saved:[/green] {rich_escape(str(written.resolve()))}")
         if args.open_browser:
             webbrowser.open(written.resolve().as_uri())
 
     if args.json_path is not None:
-        written_json = export_json(args.json_path, terminal_items, comp_stats)
-        console.print(f"[green]JSON exported:[/green] {written_json.resolve()}")
+        written_json = export_json(args.json_path, terminal_items, comp_stats, currency=currency)
+        console.print(f"[green]JSON exported:[/green] {rich_escape(str(written_json.resolve()))}")
 
     if args.csv_path is not None:
-        written_csv = export_csv(args.csv_path, terminal_items)
-        console.print(f"[green]CSV exported:[/green] {written_csv.resolve()}")
+        written_csv = export_csv(args.csv_path, terminal_items, currency=currency)
+        console.print(f"[green]CSV exported:[/green] {rich_escape(str(written_csv.resolve()))}")
 
 
-async def _handle_search(args: argparse.Namespace, client: MercariClient, console: Console) -> int:
+async def _handle_search(
+    args: argparse.Namespace,
+    client: MercariClient,
+    currency: CurrencyDisplay,
+    console: Console,
+) -> int:
     resolved = resolve_query(args.query, junk_mode=args.junk, translate=args.translate)
     if resolved.warning:
         console.print(f"[yellow]{rich_escape(resolved.warning)}[/yellow]")
@@ -195,12 +220,18 @@ async def _handle_search(args: argparse.Namespace, client: MercariClient, consol
         jp_query=resolved.active_query,
         args=args,
         cache_note=cache_note,
+        currency=currency,
         console=console,
     )
     return 0
 
 
-async def _handle_hunt(args: argparse.Namespace, client: MercariClient, console: Console) -> int:
+async def _handle_hunt(
+    args: argparse.Namespace,
+    client: MercariClient,
+    currency: CurrencyDisplay,
+    console: Console,
+) -> int:
     preset = PRESETS[args.preset]
     junk_mode = bool(preset["junk_mode"])
     queries: tuple[str, ...] = preset["queries"]  # type: ignore[assignment]
@@ -269,12 +300,18 @@ async def _handle_hunt(args: argparse.Namespace, client: MercariClient, console:
         jp_query=", ".join(queries),
         args=args,
         cache_note=f"Preset '{args.preset}': {len(queries)} queries ({cached_hits} cached active)",
+        currency=currency,
         console=console,
     )
     return 0
 
 
-async def _handle_inspect(args: argparse.Namespace, client: MercariClient, console: Console) -> int:
+async def _handle_inspect(
+    args: argparse.Namespace,
+    client: MercariClient,
+    currency: CurrencyDisplay,
+    console: Console,
+) -> int:
     item = await client.get_item(args.item_id)
     if item is None:
         console.print(f"[red]Listing {rich_escape(args.item_id)} not found or deleted (403/404).[/red]")
@@ -295,9 +332,10 @@ async def _handle_inspect(args: argparse.Namespace, client: MercariClient, conso
 
     safe_name = rich_escape(item.name)
     safe_status = rich_escape(item.status)
+    price_str = currency.format_dual(item.price)
     lines = [
         f"[bold]Title:[/bold] {safe_name}",
-        f"[bold]Price:[/bold] ¥{item.price:,}  |  [bold]Status:[/bold] {safe_status}  |  [bold]Likes:[/bold] {item.num_likes if item.num_likes is not None else '—'}",
+        f"[bold]Price:[/bold] {price_str}  |  [bold]Status:[/bold] {safe_status}  |  [bold]Likes:[/bold] {item.num_likes if item.num_likes is not None else '—'}",
         f"[bold]Junk Tier:[/bold] {junk_tier.value} ({', '.join(junk_signals) or 'none'})",
         f"[bold]Decoy:[/bold] {'yes (' + ', '.join(decoy_reasons) + ')' if is_decoy else 'no'}",
         f"[bold]Mercari JP:[/bold] {links.mercari}",
@@ -328,6 +366,7 @@ def run_cli(
     argv: list[str] | None = None,
     *,
     client_factory: Callable[[SearchCache], MercariClient] | None = None,
+    fx_fetcher: Callable[[], dict[str, float]] | None = None,
     console: Console | None = None,
 ) -> int:
     out = console or Console()
@@ -340,17 +379,27 @@ def run_cli(
     cache = SearchCache(args.cache_path)
     if args.command == "cache-clear":
         removed = cache.clear()
-        out.print(f"[green]Cleared {removed} cached entries from {cache.db_path}.[/green]")
+        out.print(f"[green]Cleared {removed} cached entries from {rich_escape(str(cache.db_path))}.[/green]")
         return 0
+
+    currency, fx_warning = resolve_currency(
+        args.currency,
+        fx_rate=args.fx_rate,
+        cache=cache,
+        no_cache=args.no_cache,
+        fetcher=fx_fetcher,
+    )
+    if fx_warning:
+        out.print(f"[yellow]{rich_escape(fx_warning)}[/yellow]")
 
     client = client_factory(cache) if client_factory is not None else MercariClient(cache=cache)
     try:
         if args.command == "search":
-            return asyncio.run(_handle_search(args, client, out))
+            return asyncio.run(_handle_search(args, client, currency, out))
         if args.command == "hunt":
-            return asyncio.run(_handle_hunt(args, client, out))
+            return asyncio.run(_handle_hunt(args, client, currency, out))
         if args.command == "inspect":
-            return asyncio.run(_handle_inspect(args, client, out))
+            return asyncio.run(_handle_inspect(args, client, currency, out))
     except MercariClientError as exc:
         out.print(f"[bold red]Error:[/bold red] {rich_escape(str(exc))}")
         return 1

@@ -43,6 +43,15 @@ class SearchCache:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fx_cache (
+                    base_currency TEXT PRIMARY KEY,
+                    rates_json TEXT NOT NULL,
+                    fetched_at REAL NOT NULL
+                )
+                """
+            )
 
     @staticmethod
     def make_key(
@@ -105,7 +114,48 @@ class SearchCache:
                 (cache_key, payload_json, current),
             )
 
+    def get_fx_rates(
+        self,
+        base_currency: str,
+        ttl_seconds: int | None,
+        now: float | None = None,
+    ) -> dict[str, float] | None:
+        current = time.time() if now is None else now
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT rates_json, fetched_at FROM fx_cache WHERE base_currency = ?",
+                (base_currency.upper(),),
+            ).fetchone()
+        if row is None:
+            return None
+        rates_json, fetched_at = row
+        if ttl_seconds is not None and (current - float(fetched_at)) > ttl_seconds:
+            return None
+        raw = json.loads(rates_json)
+        return {str(k).upper(): float(v) for k, v in raw.items()}
+
+    def set_fx_rates(
+        self,
+        base_currency: str,
+        rates: dict[str, float],
+        now: float | None = None,
+    ) -> None:
+        current = time.time() if now is None else now
+        rates_json = json.dumps({str(k).upper(): float(v) for k, v in rates.items()})
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO fx_cache (base_currency, rates_json, fetched_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(base_currency) DO UPDATE SET
+                    rates_json = excluded.rates_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (base_currency.upper(), rates_json, current),
+            )
+
     def clear(self) -> int:
         with closing(self._connect()) as conn, conn:
-            cur = conn.execute("DELETE FROM search_cache")
-            return int(cur.rowcount or 0)
+            cur_search = conn.execute("DELETE FROM search_cache")
+            cur_fx = conn.execute("DELETE FROM fx_cache")
+            return int(cur_search.rowcount or 0) + int(cur_fx.rowcount or 0)

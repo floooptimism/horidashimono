@@ -196,3 +196,44 @@ def test_render_html_report_uses_sync_onemall_copy_fallback_and_handles_empty_st
     console = Console(file=buf, force_terminal=False, width=140)
     render_terminal_table([shop_item], [], title="shop test", jp_query="ソニー ウォークマン", console=console)
     assert "shop_999" in buf.getvalue()
+
+
+def test_render_terminal_html_and_exports_with_php_currency(tmp_path):
+    from jp_deal_finder.fx import CurrencyDisplay
+
+    php = CurrencyDisplay(code="PHP", symbol="₱", rate_from_jpy=0.38)
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=140)
+    render_terminal_table(
+        [_sample_scored()],
+        _sample_stats(),
+        title="olympus xa",
+        jp_query="オリンパス XA",
+        currency=php,
+        console=console,
+    )
+    term_out = buf.getvalue()
+    assert "₱1,710" in term_out
+    assert "1 JPY = 0.3800 PHP" in term_out
+
+    html_doc = render_html_report(
+        [_sample_scored()],
+        _sample_stats(),
+        title="olympus xa",
+        jp_query="オリンパス XA",
+        currency=php,
+    )
+    assert "₱1,710" in html_doc
+    assert "1 JPY = 0.3800 PHP" in html_doc
+    assert "₱3,800" in html_doc
+
+    json_path = export_json(tmp_path / "php.json", [_sample_scored()], _sample_stats(), currency=php)
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["currency"] == "PHP"
+    assert payload["items"][0]["price_converted"] == 1710.0
+
+    csv_path = export_csv(tmp_path / "php.csv", [_sample_scored()], currency=php)
+    with csv_path.open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows[0]["currency"] == "PHP"
+    assert rows[0]["price_converted"] == "1710.0"

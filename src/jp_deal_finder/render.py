@@ -13,6 +13,7 @@ from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 
+from jp_deal_finder.fx import JPY_ONLY, CurrencyDisplay
 from jp_deal_finder.models import CompStats, JunkTier, ScoredListing
 
 
@@ -38,6 +39,14 @@ def _fmt_yen(amount: float | int | None) -> str:
     return f"¥{int(round(amount)):,}"
 
 
+def _fmt_price(amount: float | int | None, currency: CurrencyDisplay | None = None) -> str:
+    if amount is None:
+        return "—"
+    if currency is None or currency.is_jpy:
+        return _fmt_yen(amount)
+    return currency.format_dual(amount)
+
+
 def _fmt_discount(discount_pct: float | None, low_confidence: bool) -> str:
     if discount_pct is None or low_confidence:
         return "—"
@@ -61,9 +70,11 @@ def render_terminal_table(
     jp_query: str = "",
     top: int = 25,
     cache_note: str = "",
+    currency: CurrencyDisplay | None = None,
     console: Console | None = None,
 ) -> None:
     out = console or Console()
+    curr = currency or JPY_ONLY
     stats_list = _as_stats_list(comp_stats)
     stats_by_query = {s.query: s for s in stats_list}
 
@@ -77,9 +88,13 @@ def render_terminal_table(
 
     if len(stats_list) == 1:
         s = stats_list[0]
-        iqr_str = f"{_fmt_yen(s.q1_price)} – {_fmt_yen(s.q3_price)}" if s.q1_price and s.q3_price else "—"
+        iqr_str = (
+            f"{_fmt_price(s.q1_price, curr)} – {_fmt_price(s.q3_price, curr)}"
+            if s.q1_price and s.q3_price
+            else "—"
+        )
         summary_lines.append(
-            f"[bold]Sold Comps:[/bold] Median [green]{_fmt_yen(s.median_price)}[/green] "
+            f"[bold]Sold Comps:[/bold] Median [green]{_fmt_price(s.median_price, curr)}[/green] "
             f"(IQR {iqr_str} | {s.clean_count} clean, {s.excluded_decoys} decoys excluded)"
         )
         if s.low_confidence:
@@ -87,6 +102,9 @@ def render_terminal_table(
     else:
         low_count = sum(1 for s in stats_list if s.low_confidence)
         summary_lines.append(f"[bold]Multi-query hunt:[/bold] {len(stats_list)} queries ({low_count} low confidence)")
+
+    if not curr.is_jpy:
+        summary_lines.append(f"[bold]Currency:[/bold] {rich_escape(curr.code)} (1 JPY = {curr.rate_from_jpy:.4f} {rich_escape(curr.code)})")
 
     if cache_note:
         summary_lines.append(f"[dim]{rich_escape(cache_note)}[/dim]")
@@ -99,7 +117,7 @@ def render_terminal_table(
 
     table = Table(show_header=True, header_style="bold cyan", expand=True)
     table.add_column("#", justify="right", width=3)
-    table.add_column("Price", justify="right", width=10)
+    table.add_column("Price", justify="right", width=10 if curr.is_jpy else 20)
     table.add_column("vs Sold", justify="right", width=9)
     table.add_column("Tag", width=15)
     table.add_column("Title", ratio=3)
@@ -125,7 +143,7 @@ def render_terminal_table(
         link_markup = f"[link={item.links.mercari}]{rich_escape(item.listing.id)}[/link]"
         table.add_row(
             str(idx),
-            _fmt_yen(item.listing.price),
+            _fmt_price(item.listing.price, curr),
             f"[{disc_style}]{disc_str}[/{disc_style}]",
             f"[{tag_style}]{tag_text}[/{tag_style}]",
             title_text,
@@ -135,13 +153,23 @@ def render_terminal_table(
     out.print(table)
 
 
-def _scored_to_export_dict(item: ScoredListing, stats_by_query: dict[str, CompStats]) -> dict[str, Any]:
+def _scored_to_export_dict(
+    item: ScoredListing,
+    stats_by_query: dict[str, CompStats],
+    currency: CurrencyDisplay | None = None,
+) -> dict[str, Any]:
     stats = stats_by_query.get(item.source_query)
+    curr = currency or JPY_ONLY
+    sold_median = stats.median_price if stats else None
     return {
         "id": item.listing.id,
         "name": item.listing.name,
         "price_jpy": item.listing.price,
-        "sold_median_jpy": stats.median_price if stats else None,
+        "currency": curr.code,
+        "fx_rate": curr.rate_from_jpy,
+        "price_converted": round(curr.convert(item.listing.price), 2),
+        "sold_median_jpy": sold_median,
+        "sold_median_converted": round(curr.convert(sold_median), 2) if sold_median is not None else None,
         "low_confidence": stats.low_confidence if stats else True,
         "discount_pct": item.discount_pct,
         "deal_score": item.deal_score,
@@ -165,7 +193,9 @@ def render_html_report(
     *,
     title: str,
     jp_query: str = "",
+    currency: CurrencyDisplay | None = None,
 ) -> str:
+    curr = currency or JPY_ONLY
     stats_list = _as_stats_list(comp_stats)
     stats_by_query = {s.query: s for s in stats_list}
     default_stats = stats_list[0] if stats_list else None
@@ -174,11 +204,15 @@ def render_html_report(
     safe_jp = html.escape(jp_query or title)
 
     summary_pills: list[str] = []
+    if not curr.is_jpy:
+        summary_pills.append(
+            f'<span class="pill"><strong>FX</strong>: 1 JPY = {curr.rate_from_jpy:.4f} {html.escape(curr.code)}</span>'
+        )
     for s in stats_list[:6]:
         warn = " ⚠ low comps" if s.low_confidence else ""
         summary_pills.append(
             f'<span class="pill"><strong>{html.escape(s.query)}</strong>: '
-            f'median {html.escape(_fmt_yen(s.median_price))} '
+            f'median {html.escape(_fmt_price(s.median_price, curr))} '
             f'({s.clean_count} clean / {s.excluded_decoys} decoys{warn})</span>'
         )
 
@@ -217,6 +251,14 @@ def render_html_report(
         signals_block = f'<div class="signals">Signals: {safe_signals}</div>' if safe_signals else ""
         created_ts = int(item.listing.created.timestamp()) if item.listing.created else 0
 
+        if curr.is_jpy:
+            price_html = f'<span class="price">{html.escape(_fmt_yen(item.listing.price))}</span>'
+        else:
+            price_html = (
+                f'<span class="price">{html.escape(curr.format_amount(item.listing.price))} '
+                f'<small class="price-jpy">{html.escape(_fmt_yen(item.listing.price))}</small></span>'
+            )
+
         cards_html.append(
             f'<article class="card" '
             f'data-title="{safe_name.lower()}" '
@@ -229,8 +271,8 @@ def render_html_report(
             f'<div class="thumb-wrap">{img_tag}</div>'
             f'<div class="card-body">'
             f'<div class="badges">{"".join(badges)}</div>'
-            f'<div class="price-row"><span class="price">{html.escape(_fmt_yen(item.listing.price))}</span>'
-            f'<span class="comp">Sold med: {html.escape(_fmt_yen(median_price))}</span></div>'
+            f'<div class="price-row">{price_html}'
+            f'<span class="comp">Sold med: {html.escape(_fmt_price(median_price, curr))}</span></div>'
             f'<h3 class="title">{safe_name}</h3>'
             f'{signals_block}{desc_block}'
             f'<div class="meta">{safe_query} · {html.escape(item.listing.id)}</div>'
@@ -272,8 +314,9 @@ def render_html_report(
   .badge-promising {{ background:rgba(245,158,11,.22); color:#fcd34d; }}
   .badge-hard {{ background:rgba(239,68,68,.22); color:#fca5a5; }}
   .badge-decoy {{ background:rgba(192,132,252,.22); color:#e9d5ff; }}
-  .price-row {{ display:flex; justify-content:space-between; align-items:baseline; }}
-  .price {{ font-size:1.2rem; font-weight:700; }}
+  .price-row {{ display:flex; justify-content:space-between; align-items:baseline; gap:6px; flex-wrap:wrap; }}
+  .price {{ font-size:1.15rem; font-weight:700; }}
+  .price-jpy {{ font-size:0.8rem; font-weight:500; color:var(--muted); }}
   .comp {{ font-size:0.8rem; color:var(--muted); }}
   .title {{ margin:0; font-size:0.95rem; line-height:1.35; font-weight:500; }}
   .signals {{ font-size:0.8rem; color:#fcd34d; }}
@@ -437,10 +480,15 @@ def export_json(
     path: Path,
     scored: list[ScoredListing],
     comp_stats: CompStats | list[CompStats],
+    *,
+    currency: CurrencyDisplay | None = None,
 ) -> Path:
+    curr = currency or JPY_ONLY
     stats_list = _as_stats_list(comp_stats)
     stats_by_query = {s.query: s for s in stats_list}
     payload = {
+        "currency": curr.code,
+        "fx_rate": curr.rate_from_jpy,
         "comp_stats": [
             {
                 "query": s.query,
@@ -456,18 +504,26 @@ def export_json(
             }
             for s in stats_list
         ],
-        "items": [_scored_to_export_dict(item, stats_by_query) for item in scored],
+        "items": [_scored_to_export_dict(item, stats_by_query, curr) for item in scored],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
 
-def export_csv(path: Path, scored: list[ScoredListing]) -> Path:
+def export_csv(
+    path: Path,
+    scored: list[ScoredListing],
+    *,
+    currency: CurrencyDisplay | None = None,
+) -> Path:
+    curr = currency or JPY_ONLY
     fieldnames = [
         "id",
         "name",
         "price_jpy",
+        "currency",
+        "price_converted",
         "discount_pct",
         "deal_score",
         "junk_tier",
@@ -488,6 +544,8 @@ def export_csv(path: Path, scored: list[ScoredListing]) -> Path:
                     "id": item.listing.id,
                     "name": item.listing.name,
                     "price_jpy": item.listing.price,
+                    "currency": curr.code,
+                    "price_converted": round(curr.convert(item.listing.price), 2),
                     "discount_pct": item.discount_pct,
                     "deal_score": item.deal_score,
                     "junk_tier": item.junk_tier.value,
