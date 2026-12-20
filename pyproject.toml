@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jp-deal-finder"
+version = "0.1.0"
+description = "Local CLI deal & hidden-junk finder for Mercari Japan"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "mercapi>=0.5.0",
+    "rich>=13.9.0",
+    "deep-translator>=1.11.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+jp-deals = "jp_deal_finder.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jp_deal_finder"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
