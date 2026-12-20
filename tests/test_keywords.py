@@ -1,0 +1,72 @@
+from jp_deal_finder.keywords import PRESETS, resolve_query, translate_text
+
+
+def test_resolve_multiword_english_phrase_preserves_model_number():
+    res = resolve_query("olympus xa2")
+    assert res.jp_query == "オリンパス XA2"
+    assert res.active_query == "オリンパス XA2"
+    assert res.sold_query == "オリンパス XA2"
+    assert ("olympus", "オリンパス") in res.matched_aliases
+
+
+def test_resolve_longest_phrase_first():
+    res = resolve_query("gameboy pocket")
+    assert res.jp_query == "ゲームボーイポケット"
+    assert res.matched_aliases == (("gameboy pocket", "ゲームボーイポケット"),)
+
+
+def test_resolve_raw_japanese_passthrough():
+    res = resolve_query("ゲームボーイカラー 本体")
+    assert res.jp_query == "ゲームボーイカラー 本体"
+    assert res.matched_aliases == ()
+
+
+def test_resolve_junk_mode_appends_junk_only_to_active_query():
+    res = resolve_query("gameboy advance sp", junk_mode=True)
+    assert res.sold_query == "ゲームボーイアドバンスSP"
+    assert res.active_query == "ゲームボーイアドバンスSP ジャンク"
+
+
+def test_resolve_junk_mode_strips_junk_from_sold_query_when_user_included_it():
+    res = resolve_query("オリンパス XA ジャンク", junk_mode=True)
+    assert res.active_query == "オリンパス XA ジャンク"
+    assert res.sold_query == "オリンパス XA"
+
+
+def test_resolve_optional_translator_used_for_unmapped_english():
+    def fake_translator(text: str) -> str:
+        assert text == "vintage rangefinder"
+        return "ヴィンテージ レンジファインダー"
+
+    res = resolve_query("vintage rangefinder", translate=True, translator=fake_translator)
+    assert res.jp_query == "ヴィンテージ レンジファインダー"
+    assert res.used_translator is True
+    assert res.warning is None
+
+
+def test_resolve_translator_failure_falls_back_gracefully():
+    def broken_translator(_text: str) -> str:
+        raise RuntimeError("network offline")
+
+    res = resolve_query("rare synth", translate=True, translator=broken_translator)
+    assert res.jp_query == "rare synth"
+    assert res.used_translator is False
+    assert res.warning is not None and "offline" in res.warning
+
+
+def test_translate_text_graceful_fallback():
+    def broken(_text: str) -> str:
+        raise ConnectionError("timeout")
+
+    translated, warning = translate_text("動作未確認です", translator=broken)
+    assert translated == "動作未確認です"
+    assert warning is not None
+
+
+def test_presets_have_expected_keys_and_nonempty_queries():
+    assert {"junk-cameras", "retro-handhelds", "retro-consoles", "walkman-audio"} <= set(PRESETS)
+    for name, preset in PRESETS.items():
+        assert isinstance(preset["description"], str) and preset["description"]
+        assert isinstance(preset["junk_mode"], bool)
+        queries = preset["queries"]
+        assert isinstance(queries, tuple) and len(queries) >= 3, name
