@@ -4,9 +4,15 @@ from types import SimpleNamespace
 
 import pytest
 from mercapi.requests import SearchRequestData
+from mercapi.util.errors import IncorrectRequestError, ParseAPIResponseError
 
 from jp_deal_finder.cache import SearchCache
-from jp_deal_finder.client import MercariClient, MercariClientError, _build_search_kwargs
+from jp_deal_finder.client import (
+    MercariClient,
+    MercariClientError,
+    _build_search_kwargs,
+    _coerce_datetime,
+)
 from jp_deal_finder.models import Listing
 
 
@@ -25,11 +31,12 @@ def _fake_search_item(item_id: str, name: str, price: int, status: str = "ITEM_S
 
 
 class FakeMercapi:
-    def __init__(self, pages_by_call=None, item_responses=None, fail_times=0, delay=0.0):
+    def __init__(self, pages_by_call=None, item_responses=None, fail_times=0, delay=0.0, include_meta=True):
         self.pages_by_call = pages_by_call or {}
         self.item_responses = item_responses or {}
         self.fail_times = fail_times
         self.delay = delay
+        self.include_meta = include_meta
         self.search_calls = []
         self.item_calls = []
         self.in_flight = 0
@@ -52,13 +59,21 @@ class FakeMercapi:
 
             def _make_page(idx: int):
                 items = pages[idx] if idx < len(pages) else []
+                has_next = idx + 1 < len(pages)
 
                 async def _next_page():
-                    if idx + 1 >= len(pages):
-                        return None
+                    if not has_next:
+                        raise IncorrectRequestError(
+                            "Cannot fetch new page of search results, you are probably on the last page"
+                        )
                     return _make_page(idx + 1)
 
-                return SimpleNamespace(items=items, next_page=_next_page)
+                page_kwargs = {"items": items, "next_page": _next_page}
+                if self.include_meta:
+                    page_kwargs["meta"] = SimpleNamespace(
+                        next_page_token=f"token-{idx + 1}" if has_next else ""
+                    )
+                return SimpleNamespace(**page_kwargs)
 
             return _make_page(0)
         finally:
@@ -204,3 +219,116 @@ async def test_get_item_returns_none_on_403_deleted_and_enriches_others(tmp_path
     assert enriched[0].num_likes == 2
     assert enriched[0].seller_id == "seller-99"
     assert enriched[1].description is None
+
+
+@pytest.mark.asyncio
+async def test_search_stops_cleanly_when_total_results_below_limit(tmp_path):
+    page1 = [_fake_search_item("m1", "Item 1", 1000), _fake_search_item("m2", "Item 2", 2000)]
+    page2 = [_fake_search_item("m3", "Item 3", 3000)]
+
+    # With meta.next_page_token == "" on last page (normal mercapi behavior)
+    fake_api = FakeMercapi(pages_by_call={("XA", False): [page1, page2]}, include_meta=True)
+    client = MercariClient(
+        api=fake_api,
+        cache=SearchCache(tmp_path / "cache1.db"),
+        retry_base_delay=0.0,
+    )
+    items, from_cache = await client.search("XA", sold=False, limit=10)
+    assert from_cache is False
+    assert [i.id for i in items] == ["m1", "m2", "m3"]
+
+    # Without meta attribute: next_page() raises IncorrectRequestError and ends pagination cleanly
+    fake_api_no_meta = FakeMercapi(pages_by_call={("XA", False): [page1, page2]}, include_meta=False)
+    client_no_meta = MercariClient(
+        api=fake_api_no_meta,
+        cache=SearchCache(tmp_path / "cache2.db"),
+        retry_base_delay=0.0,
+    )
+    items2, _ = await client_no_meta.search("XA", sold=False, limit=10)
+    assert [i.id for i in items2] == ["m1", "m2", "m3"]
+
+
+def test_coerce_datetime_converts_naive_local_datetime_to_utc():
+    ts = 1766192400
+    naive_local = datetime.fromtimestamp(ts)
+    expected_utc = datetime.fromtimestamp(ts, tz=timezone.utc)
+
+    assert _coerce_datetime(naive_local) == expected_utc
+    assert _coerce_datetime(expected_utc) == expected_utc
+    assert _coerce_datetime(naive_local.isoformat()) == expected_utc
+
+
+@pytest.mark.asyncio
+async def test_get_item_treats_keyerror_and_parse_error_as_missing_and_enrich_resilience(tmp_path):
+    # Real mercapi.models.item.Item has no item_type attribute
+    full_m3 = SimpleNamespace(
+        id_="m3",
+        name="オリンパス XA2",
+        price=7500,
+        status="ITEM_STATUS_ON_SALE",
+        photos=["https://example.com/m3.jpg"],
+        created=datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc),
+        updated=None,
+        seller=SimpleNamespace(id_="seller-3"),
+        description="シャッター切れます",
+        num_likes=5,
+    )
+    fake_api = FakeMercapi(
+        item_responses={
+            "m_key": KeyError("data"),
+            "m_parse": ParseAPIResponseError("bad payload"),
+            "m_err": RuntimeError("500 Internal Server Error"),
+            "m3": full_m3,
+        }
+    )
+    client = MercariClient(
+        api=fake_api,
+        cache=SearchCache(tmp_path / "cache.db"),
+        max_retries=2,
+        retry_base_delay=0.0,
+        item_delay_range=(0.0, 0.0),
+    )
+
+    assert await client.get_item("m_key") is None
+    assert await client.get_item("m_parse") is None
+    # KeyError / ParseAPIResponseError should not be retried
+    assert fake_api.item_calls == ["m_key", "m_parse"]
+
+    listings = [
+        Listing(
+            id="shop1",
+            name="Shop Item",
+            price=8000,
+            status="ITEM_STATUS_ON_SALE",
+            thumbnails=(),
+            created=None,
+            updated=None,
+            item_type="ITEM_TYPE_BEYOND",
+        ),
+        Listing(
+            id="m_err",
+            name="Transient Error Item",
+            price=4000,
+            status="ITEM_STATUS_ON_SALE",
+            thumbnails=(),
+            created=None,
+            updated=None,
+        ),
+        Listing(
+            id="m3",
+            name="オリンパス XA2",
+            price=7500,
+            status="ITEM_STATUS_ON_SALE",
+            thumbnails=(),
+            created=None,
+            updated=None,
+            item_type="ITEM_TYPE_CUSTOM",
+        ),
+    ]
+    enriched = await client.enrich_items(listings, count=3)
+
+    assert enriched[0].item_type == "ITEM_TYPE_BEYOND"
+    assert "shop1" not in fake_api.item_calls
+    assert enriched[1].description is None
+    assert enriched[2].description == "シャッター切れます"
+    assert enriched[2].item_type == "ITEM_TYPE_CUSTOM"

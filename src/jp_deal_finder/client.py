@@ -27,13 +27,13 @@ def _coerce_datetime(value: Any) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo else value.astimezone(timezone.utc)
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value, tz=timezone.utc)
     if isinstance(value, str):
         try:
             dt = datetime.fromisoformat(value)
-            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return dt if dt.tzinfo else dt.astimezone(timezone.utc)
         except ValueError:
             return None
     return None
@@ -60,8 +60,14 @@ def _to_listing(raw: Any, fallback_status: str = "ITEM_STATUS_ON_SALE") -> Listi
 
 
 def _is_not_found_or_forbidden(exc: Exception) -> bool:
+    if isinstance(exc, KeyError) or exc.__class__.__name__ == "ParseAPIResponseError":
+        return True
     text = str(exc).lower()
     return "403" in text or "404" in text or "forbidden" in text or "not found" in text or "deleted" in text
+
+
+def _is_end_of_pagination(exc: Exception) -> bool:
+    return exc.__class__.__name__ == "IncorrectRequestError"
 
 
 def _build_search_kwargs(
@@ -181,10 +187,17 @@ class MercariClient:
                     break
             if len(listings) >= limit:
                 break
+            meta = getattr(page, "meta", None)
+            if meta is not None and not getattr(meta, "next_page_token", None):
+                break
             next_page_fn = getattr(page, "next_page", None)
             if not callable(next_page_fn):
                 break
-            page = await self._call_with_retry(next_page_fn)
+            page = await self._call_with_retry(
+                next_page_fn,
+                return_none_if=_is_end_of_pagination,
+                error_context="Fetching next search page",
+            )
 
         self.cache.set(cache_key, listings)
         return listings, False
@@ -242,11 +255,19 @@ class MercariClient:
         updated = list(listings)
         target_count = min(count, len(updated))
         lo, hi = self.item_delay_range
+        fetched_any = False
 
         for idx in range(target_count):
-            if idx > 0 and hi > 0:
+            item_type_upper = updated[idx].item_type.upper()
+            if "BEYOND" in item_type_upper or "SHOP" in item_type_upper:
+                continue
+            if fetched_any and hi > 0:
                 await asyncio.sleep(random.uniform(lo, hi))
-            full = await self.get_item(updated[idx].id)
+            fetched_any = True
+            try:
+                full = await self.get_item(updated[idx].id)
+            except MercariClientError:
+                continue
             if full is not None:
                 updated[idx] = Listing(
                     id=updated[idx].id,
@@ -256,7 +277,7 @@ class MercariClient:
                     thumbnails=full.thumbnails or updated[idx].thumbnails,
                     created=full.created or updated[idx].created,
                     updated=full.updated or updated[idx].updated,
-                    item_type=full.item_type or updated[idx].item_type,
+                    item_type=updated[idx].item_type or full.item_type,
                     seller_id=full.seller_id or updated[idx].seller_id,
                     description=full.description,
                     num_likes=full.num_likes,
