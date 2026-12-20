@@ -70,3 +70,17 @@ def test_presets_have_expected_keys_and_nonempty_queries():
         assert isinstance(preset["junk_mode"], bool)
         queries = preset["queries"]
         assert isinstance(queries, tuple) and len(queries) >= 3, name
+
+
+def test_resolve_single_pass_no_double_substitution():
+    res_3ds = resolve_query("nintendo 3ds")
+    assert res_3ds.jp_query == "ニンテンドー3DS"
+    assert res_3ds.matched_aliases == (("nintendo 3ds", "ニンテンドー3DS"),)
+
+    res_new_3ds = resolve_query("new 3ds")
+    assert res_new_3ds.jp_query == "Newニンテンドー3DS"
+    assert res_new_3ds.matched_aliases == (("new 3ds", "Newニンテンドー3DS"),)
+
+    res_vita = resolve_query("playstation vita")
+    assert res_vita.jp_query == "PS Vita"
+    assert res_vita.matched_aliases == (("playstation vita", "PS Vita"),)

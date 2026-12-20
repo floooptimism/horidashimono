@@ -133,6 +133,10 @@ PRESETS: dict[str, dict[str, object]] = {
 _SORTED_ALIASES: tuple[tuple[str, str], ...] = tuple(
     sorted(EN_TO_JP_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True)
 )
+_ALIAS_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9])(?:{'|'.join(re.escape(k) for k, _ in _SORTED_ALIASES)})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _HAS_JAPANESE_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 _HAS_ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
@@ -185,14 +189,15 @@ def resolve_query(
 ) -> ResolvedQuery:
     """Resolve user query into Japanese Mercari queries for active and sold searches."""
     cleaned = _normalize_spaces(query)
-    working = cleaned
     matched: list[tuple[str, str]] = []
 
-    for en_term, jp_term in _SORTED_ALIASES:
-        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(en_term)}(?![A-Za-z0-9])", re.IGNORECASE)
-        if pattern.search(working):
-            working = pattern.sub(jp_term, working)
-            matched.append((en_term, jp_term))
+    def _replace_alias(match: re.Match[str]) -> str:
+        matched_key = match.group(0).lower()
+        jp_term = EN_TO_JP_ALIASES[matched_key]
+        matched.append((matched_key, jp_term))
+        return jp_term
+
+    working = _ALIAS_PATTERN.sub(_replace_alias, cleaned)
 
     working = _normalize_spaces(_uppercase_model_tokens(working))
     used_translator = False
