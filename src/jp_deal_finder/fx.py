@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from jp_deal_finder.cache import SearchCache
 
 DEFAULT_CURRENCY = "PHP"
+PH_DE_MINIMIS_PHP = 10_000.0
+PH_VAT_RATE = 0.12
 FX_TTL_SECONDS = 24 * 60 * 60
 FX_ENDPOINT_JPY = "https://open.er-api.com/v6/latest/JPY"
 
@@ -133,3 +135,22 @@ def resolve_currency(
         return JPY_ONLY, f"Unknown currency code '{code}'; showing JPY only."
 
     return CurrencyDisplay(code=code, symbol=symbol_for(code), rate_from_jpy=float(rates[code])), None
+
+
+def vat_estimate_php(
+    jpy_price: float | int,
+    currency: CurrencyDisplay | None,
+) -> tuple[float, float] | None:
+    """Return (est_vat_php, est_total_with_vat_php) when currency is PHP.
+
+    Items converted to <= ₱10,000 fall under the PH de minimis threshold (0 VAT).
+    Items > ₱10,000 incur an estimated +12% VAT. Returns None for non-PHP currencies.
+    """
+    if currency is None or currency.code.upper() != "PHP":
+        return None
+    price_php = currency.convert(jpy_price)
+    if price_php <= PH_DE_MINIMIS_PHP:
+        return 0.0, round(price_php, 2)
+    vat = round(price_php * PH_VAT_RATE, 2)
+    total = round(price_php + vat, 2)
+    return vat, total

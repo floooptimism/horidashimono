@@ -237,3 +237,62 @@ def test_render_terminal_html_and_exports_with_php_currency(tmp_path):
         rows = list(csv.DictReader(fh))
     assert rows[0]["currency"] == "PHP"
     assert rows[0]["price_converted"] == "1710.0"
+
+
+def test_render_shutter_flaws_and_ph_vat_footer_and_json(tmp_path):
+    from jp_deal_finder.fx import CurrencyDisplay
+
+    php = CurrencyDisplay(code="PHP", symbol="₱", rate_from_jpy=0.40)
+    high_listing = Listing(
+        id="m_high",
+        name="OLYMPUS OM-D E-M1 Mark III",
+        price=74000,
+        status="ITEM_STATUS_ON_SALE",
+        thumbnails=("https://static.mercdn.net/thumb/m_high.jpg",),
+        created=datetime(2026, 12, 20, 4, 0, tzinfo=timezone.utc),
+        updated=None,
+        description="シャッター回数 30772回",
+    )
+    high_scored = ScoredListing(
+        listing=high_listing,
+        is_decoy=False,
+        decoy_reasons=(),
+        junk_tier=JunkTier.NORMAL,
+        junk_signals=(),
+        discount_pct=15.0,
+        deal_score=10.0,
+        links=build_links("m_high"),
+        source_query="E-M1 Mark III",
+        shutter_count=30772,
+        flaw_warnings=("コーティング劣化",),
+    )
+    stats = _sample_stats(query="E-M1 Mark III")
+
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=160)
+    render_terminal_table([high_scored], stats, title="em1", currency=php, console=console)
+    term_out = buf.getvalue()
+    assert "30,772" in term_out
+    assert "コーティング劣化" in term_out
+    assert "de minimis" in term_out
+    assert "12% PH VAT" in term_out
+
+    html_doc = render_html_report([high_scored], stats, title="em1", currency=php)
+    assert "30,772 shots" in html_doc
+    assert "コーティング劣化" in html_doc
+    assert "Est. +12% PH VAT" in html_doc
+    assert "de minimis" in html_doc
+
+    json_path = export_json(tmp_path / "vat.json", [high_scored], stats, currency=php)
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    item_json = payload["items"][0]
+    assert item_json["shutter_count"] == 30772
+    assert item_json["flaw_warnings"] == ["コーティング劣化"]
+    assert item_json["est_vat_php"] == 3552.0  # 29600 * 0.12
+    assert item_json["est_total_with_vat_php"] == 33152.0
+
+    csv_path = export_csv(tmp_path / "vat.csv", [high_scored], currency=php)
+    with csv_path.open(encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows[0]["shutter_count"] == "30772"
+    assert rows[0]["flaw_warnings"] == "コーティング劣化"

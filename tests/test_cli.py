@@ -414,3 +414,109 @@ def test_cli_default_php_currency_and_overrides(tmp_path):
     assert code_jpy == 0
     assert "₱" not in buf_jpy.getvalue()
     assert "¥5,500" in buf_jpy.getvalue()
+
+
+def test_cli_exclude_filters_sold_comps_and_active_in_search_and_hunt(tmp_path):
+    class ExcludeClient:
+        def __init__(self, cache: SearchCache) -> None:
+            self.cache = cache
+
+        async def fetch_search_pair(self, active_keyword, sold_keyword, **kwargs):
+            active = [
+                _item("a_keep", f"{active_keyword} E-M5 Mark III", 40000),
+                _item("a_drop_em10", f"{active_keyword} E-M10 Mark III", 20000),
+                _item("a_drop_x", f"{active_keyword} xマウント レンズ", 15000),
+                _item("a_drop_lh", f"{active_keyword} LH-55B", 2000),
+            ]
+            sold = [
+                _item(f"s_keep_{i}", f"{sold_keyword} E-M5 Mark III", 50000, status="ITEM_STATUS_SOLD_OUT")
+                for i in range(5)
+            ] + [
+                _item(f"s_bad_{i}", f"{sold_keyword} e-m10 LH-55B", 5000, status="ITEM_STATUS_SOLD_OUT")
+                for i in range(5)
+            ]
+            return SearchPairResult(active=active, sold=sold, active_from_cache=False, sold_from_cache=False)
+
+        async def enrich_items(self, listings, count):
+            return listings
+
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=140)
+    json_out = tmp_path / "exclude_search.json"
+    code = run_cli(
+        [
+            "search",
+            "olympus em5",
+            "--exclude",
+            "E-M10,Xマウント",
+            "--exclude",
+            "lh-55b",
+            "--no-html",
+            "--json",
+            str(json_out),
+            "--cache-path",
+            str(tmp_path / "cache.db"),
+        ],
+        client_factory=ExcludeClient,
+        console=console,
+    )
+    assert code == 0
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    assert payload["comp_stats"][0]["clean_count"] == 5
+    assert payload["comp_stats"][0]["median_price"] == 50000.0
+    assert [it["id"] for it in payload["items"]] == ["a_keep"]
+    assert payload["items"][0]["discount_pct"] == 20.0
+    assert "Excluded: E-M10, Xマウント, lh-55b" in buf.getvalue()
+
+    # Hunt command also accepts --exclude and applies it before comp stats
+    json_hunt = tmp_path / "exclude_hunt.json"
+    code_hunt = run_cli(
+        [
+            "hunt",
+            "--preset",
+            "walkman-audio",
+            "--exclude",
+            "E-M10,Xマウント,LH-55B",
+            "--no-html",
+            "--json",
+            str(json_hunt),
+            "--cache-path",
+            str(tmp_path / "cache2.db"),
+        ],
+        client_factory=ExcludeClient,
+        console=Console(file=StringIO(), force_terminal=False, width=140),
+    )
+    assert code_hunt == 0
+    hunt_payload = json.loads(json_hunt.read_text(encoding="utf-8"))
+    assert all(cs["median_price"] == 50000.0 for cs in hunt_payload["comp_stats"])
+    assert all("E-M10" not in it["name"] for it in hunt_payload["items"])
+
+
+def test_cli_inspect_shows_shutter_flaws_and_ph_vat(tmp_path):
+    class RichInspectClient:
+        def __init__(self, cache: SearchCache) -> None:
+            self.cache = cache
+
+        async def get_item(self, item_id):
+            return _item(
+                item_id,
+                "OLYMPUS OM-D E-M1 Mark III",
+                74000,
+                description="シャッター回数は30772回です。ファインダーにコーティング劣化あり。注意事項\n保証対象外\n・落下、水没",
+            )
+
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=140)
+    code = run_cli(
+        ["inspect", "m_rich", "--currency", "PHP", "--fx-rate", "0.40", "--cache-path", str(tmp_path / "cache.db")],
+        client_factory=RichInspectClient,
+        console=console,
+    )
+    assert code == 0
+    out = buf.getvalue()
+    assert "normal" in out
+    assert "30,772" in out
+    assert "コーティング劣化" in out
+    assert "+12% VAT" in out
+    assert "₱3,552" in out
+    assert "₱33,152" in out

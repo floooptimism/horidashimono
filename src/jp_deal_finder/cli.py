@@ -14,10 +14,10 @@ from rich.table import Table
 
 from jp_deal_finder.cache import SearchCache
 from jp_deal_finder.client import MercariClient, MercariClientError
-from jp_deal_finder.fx import CurrencyDisplay, resolve_currency
+from jp_deal_finder.fx import CurrencyDisplay, resolve_currency, vat_estimate_php
 from jp_deal_finder.keywords import PRESETS, resolve_query, translate_text
 from jp_deal_finder.links import build_links
-from jp_deal_finder.models import CompStats, JunkTier, ScoredListing
+from jp_deal_finder.models import CompStats, JunkTier, Listing, ScoredListing
 from jp_deal_finder.render import (
     default_report_path,
     export_csv,
@@ -26,7 +26,14 @@ from jp_deal_finder.render import (
     render_terminal_table,
     write_html_report,
 )
-from jp_deal_finder.scoring import classify_junk, compute_comp_stats, detect_decoy, score_listings
+from jp_deal_finder.scoring import (
+    classify_junk,
+    compute_comp_stats,
+    detect_decoy,
+    extract_flaw_signals,
+    parse_shutter_count,
+    score_listings,
+)
 
 
 def _add_common_cache_args(parser: argparse.ArgumentParser) -> None:
@@ -57,6 +64,12 @@ def _add_filter_and_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--deep", type=int, default=0, help="Fetch full descriptions for top N listings")
     parser.add_argument("--show-decoys", action="store_true", help="Include decoy listings in terminal output")
     parser.add_argument("--hide-hard-junk", action="store_true", help="Hide hard-junk listings from output")
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        help="Exclude keyword(s) from sold comps & results (repeatable or comma-separated, case-insensitive)",
+    )
     parser.add_argument("--html", type=Path, default=None, help="Write self-contained HTML report to path")
     parser.add_argument("--no-html", action="store_true", help="Disable automatic HTML report generation")
     parser.add_argument("--open", dest="open_browser", action="store_true", help="Open generated HTML report in browser")
@@ -94,6 +107,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_clear.add_argument("--cache-path", type=Path, default=None, help="Override SQLite cache database path")
 
     return parser
+
+
+def _parse_exclude_terms(raw: list[str] | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    terms: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        for part in entry.split(","):
+            cleaned = part.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                terms.append(cleaned)
+    return tuple(terms)
+
+
+def _apply_exclude(listings: list[Listing], exclude_terms: tuple[str, ...]) -> list[Listing]:
+    if not exclude_terms:
+        return listings
+    needles = tuple(term.lower() for term in exclude_terms)
+    out: list[Listing] = []
+    for item in listings:
+        haystack = f"{item.name}\n{item.description or ''}".lower()
+        if any(needle in haystack for needle in needles):
+            continue
+        out.append(item)
+    return out
 
 
 def _filter_scored(
@@ -171,6 +214,7 @@ async def _handle_search(
     if resolved.warning:
         console.print(f"[yellow]{rich_escape(resolved.warning)}[/yellow]")
 
+    exclude_terms = _parse_exclude_terms(args.exclude)
     pair = await client.fetch_search_pair(
         resolved.active_query,
         resolved.sold_query,
@@ -180,14 +224,20 @@ async def _handle_search(
         no_cache=args.no_cache,
     )
 
-    comp_stats = compute_comp_stats(resolved.sold_query, pair.sold)
-    initial_scored = score_listings(pair.active, comp_stats, junk_mode=args.junk, source_query=resolved.sold_query)
+    filtered_sold = _apply_exclude(pair.sold, exclude_terms)
+    filtered_active = _apply_exclude(pair.active, exclude_terms)
+
+    comp_stats = compute_comp_stats(resolved.sold_query, filtered_sold)
+    initial_scored = score_listings(filtered_active, comp_stats, junk_mode=args.junk, source_query=resolved.sold_query)
 
     if args.deep > 0:
         non_decoys = [s.listing for s in initial_scored if not s.is_decoy]
         enriched = await client.enrich_items(non_decoys, args.deep)
         enriched_by_id = {item.id: item for item in enriched}
-        merged_active = [enriched_by_id.get(item.id, item) for item in pair.active]
+        merged_active = _apply_exclude(
+            [enriched_by_id.get(item.id, item) for item in filtered_active],
+            exclude_terms,
+        )
         initial_scored = score_listings(merged_active, comp_stats, junk_mode=args.junk, source_query=resolved.sold_query)
 
     filtered_terminal = _filter_scored(
@@ -212,6 +262,8 @@ async def _handle_search(
         f"Active: {'cached' if pair.active_from_cache else 'live'} · "
         f"Sold comps: {'cached' if pair.sold_from_cache else 'live'}"
     )
+    if exclude_terms:
+        cache_note = f"{cache_note} · Excluded: {', '.join(exclude_terms)}"
     _emit_outputs(
         terminal_items=filtered_terminal,
         report_items=filtered_report,
@@ -235,6 +287,7 @@ async def _handle_hunt(
     preset = PRESETS[args.preset]
     junk_mode = bool(preset["junk_mode"])
     queries: tuple[str, ...] = preset["queries"]  # type: ignore[assignment]
+    exclude_terms = _parse_exclude_terms(args.exclude)
 
     all_stats: list[CompStats] = []
     all_scored: list[ScoredListing] = []
@@ -253,9 +306,11 @@ async def _handle_hunt(
         )
         if pair.active_from_cache:
             cached_hits += 1
-        stats = compute_comp_stats(resolved.sold_query, pair.sold)
+        filtered_sold = _apply_exclude(pair.sold, exclude_terms)
+        filtered_active = _apply_exclude(pair.active, exclude_terms)
+        stats = compute_comp_stats(resolved.sold_query, filtered_sold)
         all_stats.append(stats)
-        scored = score_listings(pair.active, stats, junk_mode=junk_mode, source_query=resolved.sold_query)
+        scored = score_listings(filtered_active, stats, junk_mode=junk_mode, source_query=resolved.sold_query)
         for s in scored:
             if s.listing.id not in seen_ids:
                 seen_ids.add(s.listing.id)
@@ -271,6 +326,8 @@ async def _handle_hunt(
         rescored: list[ScoredListing] = []
         for s in all_scored:
             updated_listing = enriched_by_id.get(s.listing.id, s.listing)
+            if not _apply_exclude([updated_listing], exclude_terms):
+                continue
             st = stats_by_q[s.source_query]
             rescored.extend(score_listings([updated_listing], st, junk_mode=junk_mode, source_query=s.source_query))
         all_scored = sorted(rescored, key=lambda s: (s.listing.price <= 0, -s.deal_score, s.listing.price))
@@ -292,6 +349,9 @@ async def _handle_hunt(
         max_price=args.max_price,
     )
 
+    cache_note = f"Preset '{args.preset}': {len(queries)} queries ({cached_hits} cached active)"
+    if exclude_terms:
+        cache_note = f"{cache_note} · Excluded: {', '.join(exclude_terms)}"
     _emit_outputs(
         terminal_items=filtered_terminal,
         report_items=filtered_report,
@@ -299,7 +359,7 @@ async def _handle_hunt(
         title=f"preset:{args.preset}",
         jp_query=", ".join(queries),
         args=args,
-        cache_note=f"Preset '{args.preset}': {len(queries)} queries ({cached_hits} cached active)",
+        cache_note=cache_note,
         currency=currency,
         console=console,
     )
@@ -319,6 +379,9 @@ async def _handle_inspect(
 
     is_decoy, decoy_reasons = detect_decoy(item.name, item.description)
     junk_tier, junk_signals = classify_junk(item.name, item.description)
+    shutter_count = parse_shutter_count(item.name, item.description)
+    flaw_warnings = extract_flaw_signals(item.name, item.description)
+    vat_info = vat_estimate_php(item.price, currency)
     links = build_links(item.id, item.item_type)
 
     safe_desc = rich_escape(item.description) if item.description else "(no description)"
@@ -336,14 +399,29 @@ async def _handle_inspect(
     lines = [
         f"[bold]Title:[/bold] {safe_name}",
         f"[bold]Price:[/bold] {price_str}  |  [bold]Status:[/bold] {safe_status}  |  [bold]Likes:[/bold] {item.num_likes if item.num_likes is not None else '—'}",
-        f"[bold]Junk Tier:[/bold] {junk_tier.value} ({', '.join(junk_signals) or 'none'})",
-        f"[bold]Decoy:[/bold] {'yes (' + ', '.join(decoy_reasons) + ')' if is_decoy else 'no'}",
-        f"[bold]Mercari JP:[/bold] {links.mercari}",
-        f"[bold]Buyee:[/bold] {links.buyee or 'N/A (Mercari Shops)'}",
-        f"[bold]OneMall:[/bold] {links.onemall} (paste Mercari URL)",
-        "",
-        f"[bold]Description:[/bold]\n{desc_display}",
     ]
+    if vat_info is not None and vat_info[0] > 0:
+        lines.append(
+            f"[bold]Est. PH Landed:[/bold] +12% VAT ₱{int(round(vat_info[0])):,} "
+            f"→ est. total [yellow]₱{int(round(vat_info[1])):,}[/yellow] "
+            "[dim](exceeds ₱10,000 de minimis)[/dim]"
+        )
+    lines.append(f"[bold]Junk Tier:[/bold] {junk_tier.value} ({', '.join(rich_escape(s) for s in junk_signals) or 'none'})")
+    if shutter_count is not None:
+        lines.append(f"[bold]Shutter Count:[/bold] [cyan]{shutter_count:,}[/cyan]")
+    if flaw_warnings:
+        safe_flaws = ", ".join(rich_escape(f) for f in flaw_warnings)
+        lines.append(f"[bold]Flaw Warnings:[/bold] [yellow]{safe_flaws}[/yellow]")
+    lines.extend(
+        [
+            f"[bold]Decoy:[/bold] {'yes (' + ', '.join(rich_escape(r) for r in decoy_reasons) + ')' if is_decoy else 'no'}",
+            f"[bold]Mercari JP:[/bold] {links.mercari}",
+            f"[bold]Buyee:[/bold] {links.buyee or 'N/A (Mercari Shops)'}",
+            f"[bold]OneMall:[/bold] {links.onemall} (paste Mercari URL)",
+            "",
+            f"[bold]Description:[/bold]\n{desc_display}",
+        ]
+    )
     console.print(Panel("\n".join(lines), title=f"Inspect {rich_escape(item.id)}", border_style="cyan"))
     return 0
 

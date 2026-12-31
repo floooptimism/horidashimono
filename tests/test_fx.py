@@ -4,6 +4,7 @@ from jp_deal_finder.fx import (
     CurrencyDisplay,
     default_currency_code,
     resolve_currency,
+    vat_estimate_php,
 )
 
 
@@ -103,3 +104,17 @@ def test_resolve_currency_unknown_code_falls_back_to_jpy(tmp_path):
     disp, warn = resolve_currency("XYZ", cache=cache, fetcher=lambda: {"PHP": 0.38})
     assert disp.code == "JPY"
     assert warn is not None and "XYZ" in warn
+
+
+def test_vat_estimate_php_de_minimis_threshold():
+    php = CurrencyDisplay(code="PHP", symbol="₱", rate_from_jpy=0.40)
+    # 25,000 JPY * 0.40 = ₱10,000 -> under/at de minimis, 0 VAT
+    assert vat_estimate_php(25000, php) == (0.0, 10000.0)
+    # 20,000 JPY * 0.40 = ₱8,000 -> 0 VAT
+    assert vat_estimate_php(20000, php) == (0.0, 8000.0)
+    # 50,000 JPY * 0.40 = ₱20,000 -> +12% VAT = ₱2,400, total ₱22,400
+    assert vat_estimate_php(50000, php) == (2400.0, 22400.0)
+
+    usd = CurrencyDisplay(code="USD", symbol="$", rate_from_jpy=0.0067)
+    assert vat_estimate_php(50000, usd) is None
+    assert vat_estimate_php(50000, None) is None

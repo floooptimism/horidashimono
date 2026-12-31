@@ -13,7 +13,7 @@ from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 
-from jp_deal_finder.fx import JPY_ONLY, CurrencyDisplay
+from jp_deal_finder.fx import JPY_ONLY, CurrencyDisplay, vat_estimate_php
 from jp_deal_finder.models import CompStats, JunkTier, ScoredListing
 
 
@@ -124,6 +124,7 @@ def render_terminal_table(
     table.add_column("ID / Mercari", width=16)
 
     default_stats = stats_list[0] if stats_list else None
+    vat_flagged = 0
     for idx, item in enumerate(scored[:top], start=1):
         stats = stats_by_query.get(item.source_query) or default_stats
         low_conf = stats.low_confidence if stats is not None else True
@@ -136,9 +137,21 @@ def render_terminal_table(
             tag_text, tag_style = _junk_label(item.junk_tier)
 
         title_text = rich_escape(item.listing.name)
+        meta_parts: list[str] = []
+        if item.shutter_count is not None:
+            meta_parts.append(f"[cyan]S:{item.shutter_count:,}[/cyan]")
+        if item.flaw_warnings:
+            safe_flaws = ", ".join(rich_escape(flaw) for flaw in item.flaw_warnings[:2])
+            meta_parts.append(f"[yellow]⚠ {safe_flaws}[/yellow]")
         if item.junk_signals:
             safe_signals = ", ".join(rich_escape(sig) for sig in item.junk_signals[:2])
-            title_text = f"{title_text} [dim]({safe_signals})[/dim]"
+            meta_parts.append(f"[dim]({safe_signals})[/dim]")
+        if meta_parts:
+            title_text = f"{title_text} {' '.join(meta_parts)}"
+
+        vat_info = vat_estimate_php(item.listing.price, curr)
+        if vat_info is not None and vat_info[0] > 0:
+            vat_flagged += 1
 
         link_markup = f"[link={item.links.mercari}]{rich_escape(item.listing.id)}[/link]"
         table.add_row(
@@ -151,6 +164,11 @@ def render_terminal_table(
         )
 
     out.print(table)
+    if vat_flagged > 0:
+        out.print(
+            f"[dim]Note: {vat_flagged} item(s) exceed ₱10,000 de minimis — "
+            "est. +12% PH VAT applies at customs.[/dim]"
+        )
 
 
 def _scored_to_export_dict(
@@ -161,6 +179,7 @@ def _scored_to_export_dict(
     stats = stats_by_query.get(item.source_query)
     curr = currency or JPY_ONLY
     sold_median = stats.median_price if stats else None
+    vat_info = vat_estimate_php(item.listing.price, curr)
     return {
         "id": item.listing.id,
         "name": item.listing.name,
@@ -168,6 +187,8 @@ def _scored_to_export_dict(
         "currency": curr.code,
         "fx_rate": curr.rate_from_jpy,
         "price_converted": round(curr.convert(item.listing.price), 2),
+        "est_vat_php": vat_info[0] if vat_info is not None else None,
+        "est_total_with_vat_php": vat_info[1] if vat_info is not None else None,
         "sold_median_jpy": sold_median,
         "sold_median_converted": round(curr.convert(sold_median), 2) if sold_median is not None else None,
         "low_confidence": stats.low_confidence if stats else True,
@@ -175,6 +196,8 @@ def _scored_to_export_dict(
         "deal_score": item.deal_score,
         "junk_tier": item.junk_tier.value,
         "junk_signals": list(item.junk_signals),
+        "shutter_count": item.shutter_count,
+        "flaw_warnings": list(item.flaw_warnings),
         "is_decoy": item.is_decoy,
         "decoy_reasons": list(item.decoy_reasons),
         "source_query": item.source_query,
@@ -217,6 +240,7 @@ def render_html_report(
         )
 
     cards_html: list[str] = []
+    vat_flagged = 0
     for item in scored:
         stats = stats_by_query.get(item.source_query) or default_stats
         low_conf = stats.low_confidence if stats is not None else True
@@ -229,17 +253,29 @@ def render_html_report(
         safe_mercari = html.escape(item.links.mercari)
         safe_onemall = html.escape(item.links.onemall)
         safe_signals = html.escape(", ".join(item.junk_signals))
+        safe_flaws = html.escape(", ".join(item.flaw_warnings))
         safe_query = html.escape(item.source_query)
 
         badges: list[str] = []
         if item.discount_pct is not None and not low_conf and item.discount_pct > 0:
             badges.append(f'<span class="badge badge-deal">{html.escape(disc_text)} vs sold</span>')
+        if item.shutter_count is not None:
+            badges.append(f'<span class="badge badge-shutter">{item.shutter_count:,} shots</span>')
         if item.junk_tier is JunkTier.PROMISING_JUNK:
             badges.append('<span class="badge badge-promising">Promising Junk</span>')
         elif item.junk_tier is JunkTier.HARD_JUNK:
             badges.append('<span class="badge badge-hard">Hard Junk</span>')
         if item.is_decoy:
             badges.append('<span class="badge badge-decoy">Decoy</span>')
+
+        vat_info = vat_estimate_php(item.listing.price, curr)
+        vat_block = ""
+        if vat_info is not None and vat_info[0] > 0:
+            vat_flagged += 1
+            vat_block = (
+                f'<div class="vat-note">Est. +12% PH VAT: ₱{int(round(vat_info[0])):,} '
+                f'(total ₱{int(round(vat_info[1])):,})</div>'
+            )
 
         buyee_btn = (
             f'<a class="btn btn-buyee" href="{html.escape(item.links.buyee)}" target="_blank" rel="noopener">Buyee</a>'
@@ -249,6 +285,7 @@ def render_html_report(
         img_tag = f'<img src="{thumb}" alt="" loading="lazy">' if thumb else '<div class="no-img">No Image</div>'
         desc_block = f'<p class="desc">{safe_desc}</p>' if safe_desc else ""
         signals_block = f'<div class="signals">Signals: {safe_signals}</div>' if safe_signals else ""
+        flaws_block = f'<div class="flaws">⚠ {safe_flaws}</div>' if safe_flaws else ""
         created_ts = int(item.listing.created.timestamp()) if item.listing.created else 0
 
         if curr.is_jpy:
@@ -273,8 +310,9 @@ def render_html_report(
             f'<div class="badges">{"".join(badges)}</div>'
             f'<div class="price-row">{price_html}'
             f'<span class="comp">Sold med: {html.escape(_fmt_price(median_price, curr))}</span></div>'
+            f'{vat_block}'
             f'<h3 class="title">{safe_name}</h3>'
-            f'{signals_block}{desc_block}'
+            f'{flaws_block}{signals_block}{desc_block}'
             f'<div class="meta">{safe_query} · {html.escape(item.listing.id)}</div>'
             f'<div class="actions">'
             f'<a class="btn btn-mercari" href="{safe_mercari}" target="_blank" rel="noopener">Mercari JP</a>'
@@ -282,6 +320,13 @@ def render_html_report(
             f'<button class="btn btn-onemall" type="button" data-url="{safe_mercari}" data-onemall="{safe_onemall}">Copy + OneMall</button>'
             f'</div></div></article>'
         )
+
+    vat_footer = (
+        f'<footer class="vat-footer">Note: {vat_flagged} item(s) exceed ₱10,000 de minimis — '
+        f'est. +12% PH VAT may apply at customs (excluding shipping/fees).</footer>'
+        if vat_flagged > 0
+        else ""
+    )
 
     return f"""<!doctype html>
 <html lang="en">
@@ -311,15 +356,19 @@ def render_html_report(
   .badges {{ display:flex; flex-wrap:wrap; gap:5px; min-height:22px; }}
   .badge {{ font-size:0.74rem; font-weight:700; padding:2px 8px; border-radius:999px; }}
   .badge-deal {{ background:rgba(34,197,94,.2); color:#86efac; }}
+  .badge-shutter {{ background:rgba(56,189,248,.18); color:#7dd3fc; }}
   .badge-promising {{ background:rgba(245,158,11,.22); color:#fcd34d; }}
   .badge-hard {{ background:rgba(239,68,68,.22); color:#fca5a5; }}
   .badge-decoy {{ background:rgba(192,132,252,.22); color:#e9d5ff; }}
   .price-row {{ display:flex; justify-content:space-between; align-items:baseline; gap:6px; flex-wrap:wrap; }}
   .price {{ font-size:1.15rem; font-weight:700; }}
   .price-jpy {{ font-size:0.8rem; font-weight:500; color:var(--muted); }}
+  .vat-note {{ font-size:0.75rem; color:#fcd34d; }}
   .comp {{ font-size:0.8rem; color:var(--muted); }}
   .title {{ margin:0; font-size:0.95rem; line-height:1.35; font-weight:500; }}
+  .flaws {{ font-size:0.8rem; color:#fb923c; }}
   .signals {{ font-size:0.8rem; color:#fcd34d; }}
+  .vat-footer {{ max-width:1400px; margin:18px auto 0; color:var(--muted); font-size:0.85rem; }}
   .desc {{ margin:0; font-size:0.8rem; color:var(--muted); line-height:1.35; }}
   .meta {{ font-size:0.75rem; color:var(--muted); margin-top:auto; }}
   .actions {{ display:flex; gap:6px; flex-wrap:wrap; padding-top:6px; }}
@@ -354,6 +403,7 @@ def render_html_report(
 <main id="grid" class="grid">
   {"".join(cards_html)}
 </main>
+{vat_footer}
 <div id="toast">Copied Mercari URL — paste into OneMall</div>
 <script>
 (() => {{
@@ -528,6 +578,8 @@ def export_csv(
         "deal_score",
         "junk_tier",
         "junk_signals",
+        "shutter_count",
+        "flaw_warnings",
         "is_decoy",
         "source_query",
         "mercari_url",
@@ -550,6 +602,8 @@ def export_csv(
                     "deal_score": item.deal_score,
                     "junk_tier": item.junk_tier.value,
                     "junk_signals": "|".join(item.junk_signals),
+                    "shutter_count": item.shutter_count if item.shutter_count is not None else "",
+                    "flaw_warnings": "|".join(item.flaw_warnings),
                     "is_decoy": item.is_decoy,
                     "source_query": item.source_query,
                     "mercari_url": item.links.mercari,

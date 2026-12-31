@@ -92,3 +92,5 @@ class ScoredListing:
     deal_score: float
     links: ItemLinks
     source_query: str = ""
+    shutter_count: int | None = None
+    flaw_warnings: tuple[str, ...] = ()
