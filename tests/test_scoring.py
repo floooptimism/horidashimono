@@ -260,6 +260,25 @@ def test_classify_junk_still_catches_real_defects_outside_boilerplate():
     assert tier_drop is JunkTier.HARD_JUNK
     assert "破損" in sig_drop
 
+
+def test_classify_junk_ignores_negated_hard_junk_checklists():
+    desc = "画面：スレ・キズ・コーティング剥離・焼け・変色・ドット抜け・液漏れなし\n動作確認済み"
+    assert classify_junk("LUMIX DMC-GF5", desc) == (JunkTier.NORMAL, ())
+
+    desc_damage = "経年によるスレがありますが、大きな破損は見られません。\n動作正常です。"
+    assert classify_junk("FinePix S200EXR", desc_damage) == (JunkTier.NORMAL, ())
+
+    desc_mixed = "画面に液漏れなし。\nただし本体底面に破損あり。"
+    tier, signals = classify_junk("Camera", desc_mixed)
+    assert tier is JunkTier.HARD_JUNK
+    assert "破損" in signals
+    assert "液漏れ" not in signals
+
+    desc_next_sentence = "画面に液漏れ。\n問題はなし。"
+    tier_next, signals_next = classify_junk("Camera", desc_next_sentence)
+    assert tier_next is JunkTier.HARD_JUNK
+    assert "液漏れ" in signals_next
+
     tier_power, sig_power = classify_junk("カメラ", "電源が入らないため出品します。")
     assert tier_power is JunkTier.HARD_JUNK
     assert "電源が入らない" in sig_power

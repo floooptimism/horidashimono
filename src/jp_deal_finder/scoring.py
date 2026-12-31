@@ -450,11 +450,29 @@ def detect_decoy(title: str, description: str | None = None) -> tuple[bool, tupl
     return False, ()
 
 
+_HARD_JUNK_NEGATION_RE = re.compile(
+    r"^\s*(?:[:：\-－・]|\s)*(?:なし|無し|ありません|ありませんでした|ございません|"
+    r"(?:は|も)?見られません|(?:は|も)?見当たりません|(?:は|も)?確認(?:され|でき)ません|"
+    r"ない|なく|無(?=$|\s|[。\n,、\]】]))"
+)
+
+
+def _has_unnegated_hard_junk(text: str, term: str) -> bool:
+    """Return True if at least one occurrence of `term` is not immediately negated."""
+    for match in re.finditer(re.escape(term), text):
+        tail = text[match.end() : match.end() + 18]
+        # Stop at sentence/line boundary so a later negation on a different phrase doesn't hide a real defect.
+        tail = re.split(r"[。\n！!]", tail, maxsplit=1)[0]
+        if not _HARD_JUNK_NEGATION_RE.match(tail):
+            return True
+    return False
+
+
 def classify_junk(title: str, description: str | None = None) -> tuple[JunkTier, tuple[str, ...]]:
     """Classify a listing as NORMAL, PROMISING_JUNK, or HARD_JUNK."""
     cleaned_desc = strip_boilerplate(description) if description else None
     text = _combined_text(title, cleaned_desc)
-    hard_hits = [term for term in HARD_JUNK_TERMS if term in text]
+    hard_hits = [term for term in HARD_JUNK_TERMS if term in text and _has_unnegated_hard_junk(text, term)]
     if hard_hits:
         return JunkTier.HARD_JUNK, tuple(hard_hits)
 
